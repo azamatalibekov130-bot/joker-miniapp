@@ -2353,6 +2353,7 @@ button:disabled {cursor:default}
   
   
   
+  
 </head>
 <body>
   <main id="app">
@@ -4982,6 +4983,39 @@ window.JOKER_HOSTING = Object.freeze({pages:true});
 
 </script>
 <script>
+// Раздача для тренировки, отдельная от механики сетевых партий.
+(function (factory) {
+  'use strict';
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./engine.js'));
+  else window.jokerTrainingDeal = factory(window.JokerEngine);
+})(function (E) {
+  'use strict';
+// Отдельная локальная партия. Меняем карты местами, сохраняя все 36 карт.
+function localDeal(preset) {
+  const state = E.createGame({ mode: 'quick' });
+  if (preset === 'random') return state;
+  const wanted = preset === 'jokers' ? card => card.joker : card => card.rank === 14;
+  const [mine, ...others] = state.hands;
+  for (const hand of others) {
+    for (let i = 0; i < hand.length; i++) {
+      if (!wanted(hand[i])) continue;
+      const j = mine.findIndex(card => !wanted(card));
+      [hand[i], mine[j]] = [mine[j], hand[i]];
+    }
+  }
+  if (!E.trumpPreview(state).some(wanted)) {
+    const i = mine.findIndex(wanted);
+    [mine[0], mine[i]] = [mine[i], mine[0]];
+  }
+  state.hands = [mine, ...others.map(hand => E.sortHand(hand, null))];
+  return state;
+}
+
+  return localDeal;
+});
+
+</script>
+<script>
 // Панель владельца. Полномочия и закрытые карты приходят только с текущего WebSocket.
 // Состояние просмотра живёт до закрытия панели и не попадает в сохранения.
 (function () {
@@ -4991,7 +5025,42 @@ window.JOKER_HOSTING = Object.freeze({pages:true});
   const clone = s => JSON.parse(JSON.stringify(s));
   window.createJokerPanel = function ({ G, NET, h, $, FX, E, openSheet, send, start, localName, notify, telegram, renderTurnSeconds }) {
     let authorized = false, page = null, initial = null;
-    const allowed = () => telegram && authorized && NET.authed;
+    // При отключённом сетевом сервере на Pages доступна только тренировка.
+    // Ни NET.authed, ни права сервера эта проверка изменить не может.
+    let trainerUntil = 0;
+    const training = () => telegram && !NET.authed && !NET.room && NET.cfg?.wsUrl === null &&
+      Date.now() < trainerUntil && (G.screen === 'menu' || G.mode === 'local');
+    const allowed = () => telegram && authorized && NET.authed || training();
+    async function verifyTrainer(raw, opts) {
+      if (!telegram || !opts || !raw || raw.length > 3500 || !crypto?.subtle) return;
+      try {
+        const { botId, trainer } = opts;
+        if (!/^[1-9][0-9]{1,15}$/.test(botId) || !/^[a-f0-9]{64}$/.test(trainer)) return;
+        const p = new URLSearchParams(raw);
+        const keys = new Set();
+        for (const [k,v] of p) {
+          if (keys.has(k) || !/^[a-z0-9_]+$/i.test(k) || /[\n\r\0]/.test(v)) return;
+          keys.add(k);
+        }
+        const now = Date.now(), issued = Number(p.get('auth_date')) * 1000;
+        if (!Number.isSafeInteger(issued) || issued > now+300000 || now-issued > 86400000) return;
+        const sig = p.get('signature');
+        if(!sig || !/^[A-Za-z0-9_-]{86}(?:==)?$/.test(sig)) return;
+        const bytes = s => Uint8Array.from(atob(s.replace(/_/g,'/').replace(/-/g,'+')), c=>c.charCodeAt(0));
+        const encode = s => new TextEncoder().encode(s);
+        const key = await crypto.subtle.importKey('raw', bytes('578DovpGAq9FgHA9iN2lu1nzLtiwKlbBh/59NMrtJC0='), 'Ed25519',false,['verify']);
+        p.delete('hash'); p.delete('signature'); p.sort();
+        const body = [botId+':WebAppData', ...Array.from(p, ([k,v])=>k+'='+v)].join('\n');
+        if (!await crypto.subtle.verify('Ed25519',key,bytes(sig),encode(body))) return;
+        const id = JSON.parse(p.get('user')).id;
+        if (!Number.isSafeInteger(id) || id<1) return;
+        const digest = await crypto.subtle.digest('SHA-256',encode('joker-trainer:'+botId+':'+id));
+        const hex = Array.from(new Uint8Array(digest),x=>x.toString(16).padStart(2,'0')).join('');
+        if (hex !== trainer || NET.authed || NET.cfg !== opts) return;
+        trainerUntil = issued + 86400000;
+        controls();
+      } catch { /* На старых WebView без Ed25519 тренировка остаётся закрытой. */ }
+    }
     const active = () => allowed() && page && !page.closed;
     const inGame = () => G.screen==='game' && !!G.state && !G.state.daily;
     const online = () => inGame() && G.mode==='online' && NET.room?.status==='playing';
@@ -5033,6 +5102,12 @@ window.JOKER_HOSTING = Object.freeze({pages:true});
     }
     function request(action, args={}) {
       if(!active()) return;
+      if (training()) {
+        if (action==='deal' && G.screen==='menu') {
+          receive({action,preset:args.preset,state:window.jokerTrainingDeal(args.preset)});
+        } else if(action==='access' && G.mode==='local') receive({action});
+        return;
+      }
       if(!send({t:'owner',action,...args})) { close(); notify('Подключитесь к серверу заново'); }
     }
     function actionButton(attr, label, fn, main=false) {
@@ -5060,8 +5135,9 @@ window.JOKER_HOSTING = Object.freeze({pages:true});
           },preset==='jokers');
           b.dataset.ownerDeal=preset; group.append(b);
         }
-        body.append(stats,h('h4','','Особая раздача'),group,
-          h('p','owner-note','С ботами · не заменит сохранённую партию. За сетевым столом нажмите корону, чтобы посмотреть руки и обменять карты.'));
+        if (!training()) body.append(stats);
+        body.append(h('h4','','Особая раздача'),group,
+          h('p','owner-note',training()?'Тренировка с ботами. Сохранённая партия останется на месте.':'С ботами · не заменит сохранённую партию. За сетевым столом нажмите корону, чтобы посмотреть руки и обменять карты.'));
       } else {
         const intro=h('div','owner-intro');
         intro.append(h('p','owner-note',net?'Можно обменяться картами до первого хода в раздаче. Таймер продолжает идти.':'Посмотрите карты ботов или повторите раздачу с той же рукой.'),
@@ -5087,7 +5163,7 @@ window.JOKER_HOSTING = Object.freeze({pages:true});
         renderTurnSeconds();
       }
       api.done.then(()=>{if(page===api) page=null;});
-      if(!playing) request('status');
+      if(!playing && !training()) request('status');
     }
     function cardLabel(c) {
       if(c.joker) return c.color==='red'?'Красный джокер':'Чёрный джокер';
@@ -5174,7 +5250,7 @@ window.JOKER_HOSTING = Object.freeze({pages:true});
       if (swap) swap.disabled=false;
       return true;
     }
-    return {bind,controls,remember,receive,update,error,close};
+    return {verifyTrainer,bind,controls,remember,receive,update,error,close};
   };
 })();
 
@@ -7515,14 +7591,14 @@ window.JOKER_HOSTING = Object.freeze({pages:true});
   function staticConfig(source = hosting) {
     const { backend, botUsername, appShortName = '' } = source;
     if (hosting.pages && backend === null && /^[a-z0-9_]{1,32}$/i.test(botUsername)) {
-      return Object.freeze({ botUsername, appShortName: '', allowGuest:false, wsUrl:null });
+      return Object.freeze({ botUsername, appShortName: '', allowGuest:false, wsUrl:null, mainApp:source.mainApp===true, botId:source.botId, trainer:source.trainer });
     }
     const server = new URL(backend);
     if (server.protocol !== 'https:' || server.username || server.password ||
         server.pathname !== '/' || server.search || server.hash) return null;
     if (typeof botUsername !== 'string' || !/^[a-z0-9_]{1,32}$/i.test(botUsername) ||
         typeof appShortName !== 'string' || !/^[a-z0-9_]{0,64}$/i.test(appShortName)) return null;
-    return Object.freeze({ botUsername, appShortName, allowGuest: false, wsUrl: 'wss://' + server.host + '/ws' });
+    return Object.freeze({ botUsername, appShortName, mainApp:source.mainApp===true, allowGuest: false, wsUrl: 'wss://' + server.host + '/ws' });
   }
   async function loadConfig() {
     if (NET.cfg !== undefined) return NET.cfg;
@@ -7530,7 +7606,7 @@ window.JOKER_HOSTING = Object.freeze({pages:true});
       if (hosting?.pages) {
         // На Pages конфигурация загружается строго из той же папки без редиректов.
         const response = await fetch('./game.json', {cache:'no-store', mode:'same-origin', redirect:'error',
-          credentials:'omit', referrerPolicy:'no-referrer', signal:AbortSignal.timeout(9000)});
+          credentials:'omit', referrerPolicy:'no-referrer', signal:AbortSignal.timeout?.(9000)});
         if (!response.ok) throw new Error('Game configuration unavailable');
         return NET.cfg = staticConfig(await response.json());
       }
@@ -7579,7 +7655,11 @@ window.JOKER_HOSTING = Object.freeze({pages:true});
     if (hosting !== null && !cfg) { NET.status = 'unavailable'; netChanged(); return; }
     if (!initData && !(cfg && cfg.allowGuest)) { NET.status = cfg ? 'tgOnly' : 'unavailable'; netChanged(); return; }
     if (NET.ws && (NET.ws.readyState === 0 || NET.ws.readyState === 1)) return;
-    if (hosting?.pages && !cfg.wsUrl) { NET.status = 'unavailable'; netChanged(); return; }
+    if (hosting?.pages && !cfg.wsUrl) {
+      NET.status = 'unavailable'; netChanged();
+      void Owner.verifyTrainer(initData, cfg);
+      return;
+    }
     const url = hosting !== null ? cfg.wsUrl :
       (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
     let ws;
@@ -8418,6 +8498,17 @@ window.JOKER_HOSTING = Object.freeze({pages:true});
   function setBusy(b, on) { b.classList.toggle('busy', on); }
   function renderHubStatus() {
     const el = $('#hubStatus'); if (!el) return;
+    if (NET.status === 'unavailable' && hosting?.pages && NET.cfg?.wsUrl===null) {
+      const wrap = el.parentElement;
+      const card = h('div','hub-card hc-quick');
+      const header = h('div','hc-head');
+      header.append(h('div','hc-ic',ICON.table),h('h3','','Игра с друзьями'));
+      const solo = h('button','btn btn-gold btn-wide','Против ботов');
+      solo.onclick=()=>{hubBack();openBotsSheet();};
+      card.append(header,h('p','','Сетевые столы пока недоступны. Можно сыграть с ботами или пройти испытание дня.'),solo);
+      wrap.replaceChildren($('.page-head',wrap),card);
+      return;
+    }
     if (NET.status === 'tgOnly' && hosting && NET.cfg?.botUsername) {
       // При прямом открытии сайта нужен переход в бот с тем же кодом стола.
       const wrap = el.parentElement;
@@ -8425,7 +8516,7 @@ window.JOKER_HOSTING = Object.freeze({pages:true});
       const code = NET.pendingJoin;
       const header = h('div', 'hc-head');
       header.append(h('div', 'hc-ic', ICON.table), h('h3', '', code ? 'Стол ' + esc(code) : 'Игра с друзьями'));
-      card.append(header, h('div', '', 'Откройте бота в Telegram и нажмите «Старт», чтобы войти в игру.'));
+      card.append(header, h('div', '', NET.cfg.mainApp ? (NET.cfg.wsUrl ? 'Откройте «Джокер» в Telegram, чтобы сесть за стол.' : 'Сетевые столы пока недоступны. Игра с ботами работает в браузере и в Telegram.') : 'Откройте бота в Telegram и нажмите «Старт», чтобы войти в игру.'));
       const launch = h('a', 'btn btn-gold btn-wide', 'Открыть в Telegram');
       launch.href = telegramLink(NET.cfg, code);
       launch.rel = 'noreferrer';
@@ -8593,6 +8684,7 @@ window.JOKER_HOSTING = Object.freeze({pages:true});
   }
   function telegramLink(c, code) {
     const bot = `https://t.me/${c.botUsername}`;
+    if (c.mainApp) return bot + '?startapp' + (code ? '='+code : '');
     if (c.appShortName) return `${bot}/${c.appShortName}?startapp=${code || ''}`;
     // без short name мини-аппа: бот на /start CODE пришлёт кнопку, открывающую игру с ?room=CODE
     return code ? bot + '?start=' + code : bot;
