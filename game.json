@@ -1,7 +1,7 @@
 {
   "botUsername": "JokerCvCbot",
   "mainApp": true,
-  "backend": null,
+  "backend": "https://joker-cvc-server.onrender.com",
   "botId": "9038458330",
   "trainer": "9aa1c571bab5f7b603e43997580afdf3f9affa3e0511e45f011518aa3d8f44b1"
 }
